@@ -98,7 +98,9 @@ type APIError struct {
 	Msg  string
 }
 
-func (e *APIError) Error() string { return fmt.Sprintf("maiqy %s: code=%d msg=%s", e.Path, e.Code, e.Msg) }
+func (e *APIError) Error() string {
+	return fmt.Sprintf("maiqy %s: code=%d msg=%s", e.Path, e.Code, e.Msg)
+}
 
 func (m *Maiqy) do(ctx context.Context, path string, params map[string]any, out any) error {
 	body, err := CanonicalJSON(params)
@@ -200,6 +202,14 @@ func MapState(status int, total, back float64) State {
 	}
 }
 
+// RefundConfirmed 上游订单已取消/已退款，且退款金额覆盖订单金额（钱已全额回到卡速售余额）。
+func RefundConfirmed(status int, total, back float64) bool {
+	if status != 4 && status != 5 {
+		return false
+	}
+	return back > 0 && back+0.0001 >= total
+}
+
 // Query 用闲鱼订单号（external_orderno）查询上游订单。
 // 要求：所有上游订单都由桥接下单，且 external_orderno = 闲鱼订单号。
 func (m *Maiqy) Query(ctx context.Context, orderNo string) (*Order, error) {
@@ -229,12 +239,14 @@ func (m *Maiqy) Query(ctx context.Context, orderNo string) (*Order, error) {
 	if err != nil {
 		return nil, fmt.Errorf("maiqy: 无法解析状态 %q", o.Status)
 	}
+	total, back := o.TotalPrice.float(), o.HasBackMoney.float()
 	return &Order{
 		OrderNo:    orderNo,
 		UpstreamID: o.OrderSN,
-		State:      MapState(st, o.TotalPrice.float(), o.HasBackMoney.float()),
+		State:      MapState(st, total, back),
 		// 卡速售没有任何接口能查询卡密是否已使用
-		CardRedeemed: nil,
+		CardRedeemed:    nil,
+		RefundConfirmed: RefundConfirmed(st, total, back),
 	}, nil
 }
 
@@ -248,7 +260,11 @@ func (m *Maiqy) Cancel(ctx context.Context, orderNo string) (*CancelResult, erro
 	case StateNotSubmitted:
 		return nil, errors.New("maiqy: 上游无此订单，无需撤单")
 	case StateCancelled:
-		return &CancelResult{Confirmed: true, Message: "上游已取消/已退款"}, nil
+		if o.RefundConfirmed {
+			return &CancelResult{Confirmed: true, Message: "上游已取消且已退回余额"}, nil
+		}
+		// 已取消但退款金额未到账：视为已受理，继续等待
+		return &CancelResult{Accepted: true, Message: "上游已取消，等待退款到账"}, nil
 	}
 	params := map[string]any{"ordersn": o.UpstreamID}
 	if m.CallbackURL != "" {

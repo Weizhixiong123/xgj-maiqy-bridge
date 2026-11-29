@@ -78,13 +78,24 @@ func Decide(f Facts) Decision {
 		}
 
 	case xgj.OrderShipped:
-		switch {
-		case up == upstream.StateUnknown:
+		// 已发货：以「卡速售撤单是否成功、钱是否退回余额」作为买家是否已使用（点餐）的判据。
+		// 撤单会作废买家手里的卡密，所以必须明确是「仅退款」才自动撤单。
+		if f.RefundType != xgj.RefundTypeMoneyOnly {
+			return Decision{ActionManualReview, "已发货但退款类型未知（未查到售后详情），需人工审核"}
+		}
+		if redeemed != nil && *redeemed {
+			return Decision{ActionManualReview, "已发货且卡密已核销，需人工审核"}
+		}
+		switch up {
+		case upstream.StateUnknown:
 			return Decision{ActionRetryLater, "已发货且上游状态不明，暂不退款"}
-		case up == upstream.StateCancelled:
-			return Decision{ActionAgreeRefund, "已发货但上游已撤单/已退款"}
-		case up == upstream.StateSuccess && redeemed != nil && !*redeemed:
-			return Decision{ActionCancelUpstreamThenRefund, "已发货但卡密未核销，尝试作废后退款"}
+		case upstream.StateCancelled:
+			if f.Upstream.RefundConfirmed {
+				return Decision{ActionAgreeRefund, "已发货，卡速售撤单成功且资金已退回余额（买家未使用）"}
+			}
+			return Decision{ActionRetryLater, "卡速售订单已取消，但退款金额尚未确认到账，暂不退款"}
+		case upstream.StateProcessing, upstream.StateSuccess:
+			return Decision{ActionCancelUpstreamThenRefund, "已发货仅退款，先向卡速售撤单，撤单成功才退款"}
 		default:
 			return Decision{ActionManualReview, "已发货申请退款（上游" + up.String() + "），需人工审核"}
 		}

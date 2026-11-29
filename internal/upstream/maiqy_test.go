@@ -88,3 +88,23 @@ func TestMapState(t *testing.T) {
 		})
 	}
 }
+
+func TestRefundConfirmed(t *testing.T) {
+	cases := []struct {
+		status      int
+		total, back float64
+		want        bool
+	}{
+		{5, 25.07, 25.07, true},
+		{4, 25.07, 25.07, true},
+		{5, 25.07, 10, false}, // 部分退款
+		{4, 25.07, 0, false},  // 取消但未退款
+		{3, 25.07, 25.07, false},
+		{2, 1, 0, false},
+	}
+	for _, c := range cases {
+		if got := RefundConfirmed(c.status, c.total, c.back); got != c.want {
+			t.Errorf("RefundConfirmed(%d,%v,%v)=%v want %v", c.status, c.total, c.back, got, c.want)
+		}
+	}
+}

@@ -25,7 +25,16 @@ type Order struct {
 	State      State
 	// CardRedeemed 卡密是否已被核销；nil 表示上游无法判断
 	CardRedeemed *bool
+	// RefundConfirmed 上游已确认资金全额退回余额（卡速售 status 4/5 且 has_back_money ≥ total_price）
+	RefundConfirmed bool
 }
+
+// 卡速售撤单回调 close_status。
+const (
+	CloseProcessing = 1 // 处理中
+	CloseSuccess    = 2 // 撤单成功
+	CloseFailed     = 3 // 撤单失败（如卡密已使用 / 已点餐出餐）
+)
 
 type CancelResult struct {
 	// Confirmed 上游明确返回“已撤单 / 已作废”

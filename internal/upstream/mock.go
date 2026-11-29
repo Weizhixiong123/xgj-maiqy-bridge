@@ -40,5 +40,6 @@ func (m *Mock) Cancel(_ context.Context, orderNo string) (*CancelResult, error) 
 		m.Orders[orderNo] = o
 	}
 	o.State = StateCancelled
+	o.RefundConfirmed = true
 	return &CancelResult{Confirmed: true, Message: "mock cancelled"}, nil
 }

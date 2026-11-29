@@ -29,6 +29,11 @@ type Config struct {
 	// 安全开关：false 时只做判断 + 通知，不真正调用退款 / 撤单接口
 	AutoRefundEnabled bool
 
+	// 卡速售撤单失败（买家已使用）时是否自动拒绝退款；false 只通知人工
+	AutoRefuseEnabled bool
+	XgjRefuseReason   string // 须为闲管家「拒绝原因」接口返回的选项之一
+	XgjRefuseExplain  string
+
 	// 重试
 	RetryMax      int
 	RetryInterval time.Duration
@@ -59,6 +64,9 @@ func Load() *Config {
 		MaiqyAPIKey:           get("MAIQY_APIKEY", ""),
 		MaiqyCloseCallbackURL: get("MAIQY_CLOSE_CALLBACK_URL", ""),
 		AutoRefundEnabled:     getBool("AUTO_REFUND_ENABLED", false),
+		AutoRefuseEnabled:     getBool("AUTO_REFUSE_ENABLED", false),
+		XgjRefuseReason:       get("XGJ_REFUSE_REASON", ""),
+		XgjRefuseExplain:      get("XGJ_REFUSE_EXPLAIN", "商品已使用（已点餐出餐），卡速售撤单失败，无法退款"),
 		RetryMax:              getInt("RETRY_MAX", 5),
 		RetryInterval:         time.Duration(getInt("RETRY_INTERVAL_SECONDS", 60)) * time.Second,
 		NotifyWebhook:         get("NOTIFY_WEBHOOK", ""),

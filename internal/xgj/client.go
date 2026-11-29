@@ -16,14 +16,14 @@ import (
 
 // 官方开放平台接口路径。
 const (
-	PathOrderDetail      = "/api/open/order/detail"
-	PathOrderList        = "/api/open/order/list"
-	PathOrderKamList     = "/api/open/order/kam/list"
-	PathDummySend        = "/api/open/trade/logistics/dummy/send"
-	PathRefundList       = "/api/open/trade/refund/list"
-	PathRefundDetail     = "/api/open/trade/refund/detail"
-	PathRefundAgree      = "/api/open/trade/refund/operate/agree"
-	PathRefundRefuse     = "/api/open/trade/refund/operate/refused"
+	PathOrderDetail        = "/api/open/order/detail"
+	PathOrderList          = "/api/open/order/list"
+	PathOrderKamList       = "/api/open/order/kam/list"
+	PathDummySend          = "/api/open/trade/logistics/dummy/send"
+	PathRefundList         = "/api/open/trade/refund/list"
+	PathRefundDetail       = "/api/open/trade/refund/detail"
+	PathRefundAgree        = "/api/open/trade/refund/operate/agree"
+	PathRefundRefuse       = "/api/open/trade/refund/operate/refused"
 	PathRefundRefuseReason = "/api/open/trade/refund/refused/reason"
 )
 

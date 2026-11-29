@@ -51,6 +51,9 @@ func main() {
 		Store:         st,
 		Notifier:      notify.New(cfg.NotifyWebhook, cfg.NotifyKind),
 		AutoRefund:    cfg.AutoRefundEnabled,
+		AutoRefuse:    cfg.AutoRefuseEnabled,
+		RefuseReason:  cfg.XgjRefuseReason,
+		RefuseExplain: cfg.XgjRefuseExplain,
 		RetryMax:      cfg.RetryMax,
 		RetryInterval: cfg.RetryInterval,
 	}
@@ -63,8 +66,8 @@ func main() {
 	mux.HandleFunc("POST /webhook/xgj/order", xgjPushHandler(cfg, svc))
 	if maiqy != nil {
 		// 订单异步回调 与 撤单回调 处理方式相同：验签后触发重新判断
-		mux.HandleFunc("POST /webhook/maiqy/order", maiqyCallbackHandler(maiqy, svc))
-		mux.HandleFunc("POST /webhook/maiqy/close", maiqyCallbackHandler(maiqy, svc))
+		mux.HandleFunc("POST /webhook/maiqy/order", maiqyCallbackHandler(maiqy, svc, st))
+		mux.HandleFunc("POST /webhook/maiqy/close", maiqyCallbackHandler(maiqy, svc, st))
 	}
 
 	srv := &http.Server{Addr: cfg.ListenAddr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
@@ -135,7 +138,7 @@ func xgjPushHandler(cfg *config.Config, svc *service.RefundService) http.Handler
 }
 
 // maiqyCallbackHandler 接收卡速售回调：验签 → 返回 "ok" → 重新判断该订单。
-func maiqyCallbackHandler(m *upstream.Maiqy, svc *service.RefundService) http.HandlerFunc {
+func maiqyCallbackHandler(m *upstream.Maiqy, svc *service.RefundService, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		params, err := parseCallbackParams(r)
 		if err != nil {
@@ -154,6 +157,18 @@ func maiqyCallbackHandler(m *upstream.Maiqy, svc *service.RefundService) http.Ha
 			params["has_back_money"], params["recharge_hints"])
 
 		if orderNo != "" && orderNo != "<nil>" {
+			// 撤单回调：记录 close_status，撤单失败（3）时不会退款
+			if cs, ok := params["close_status"]; ok {
+				if n, err := strconv.Atoi(strings.TrimSpace(fmt.Sprint(cs))); err == nil {
+					if err := st.SetCloseResult(orderNo, store.CloseResult{
+						Status:       n,
+						HasBackMoney: fmt.Sprint(params["has_back_money"]),
+						Hints:        fmt.Sprint(params["recharge_hints"]),
+					}); err != nil {
+						log.Printf("[maiqy cb] save close result %s: %v", orderNo, err)
+					}
+				}
+			}
 			go svc.Recheck(context.Background(), orderNo)
 		}
 		w.Write([]byte("ok"))
