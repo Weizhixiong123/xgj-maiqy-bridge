@@ -1,9 +1,26 @@
 package upstream
 
 import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
 	"strconv"
+	"strings"
 	"testing"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func maiqyHTTPResp(body string) *http.Response {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
 
 func TestCanonicalJSONAndSignDocExample(t *testing.T) {
 	// 文档 1.3 签名示例
@@ -86,5 +103,82 @@ func TestMapState(t *testing.T) {
 				t.Fatalf("got %v want %v", got, c.want)
 			}
 		})
+	}
+}
+
+func TestBaseOrderNo(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"5117548213586022444-00", "5117548213586022444"},
+		{"5117548213586022444-12", "5117548213586022444"},
+		{"5117548213586022444", "5117548213586022444"},
+		{"ORD-ABC", "ORD-ABC"},
+		{"-00", "-00"},
+	}
+	for _, c := range cases {
+		if got := BaseOrderNo(c.in); got != c.want {
+			t.Fatalf("BaseOrderNo(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestQueryAndCancelWithSubOrders(t *testing.T) {
+	var closed []string
+	rejectClose := false
+
+	m := NewMaiqy("https://kss.local", "app1", "key1", "https://cb.local/close")
+	m.HTTP = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			var req map[string]any
+			b, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(b, &req)
+
+			switch r.URL.Path {
+			case "/api/v1/order/info":
+				ext, _ := req["external_orderno"].(string)
+				switch ext {
+				case "5117548213586022444":
+					return maiqyHTTPResp(`{"code":200,"msg":"ok","data":[]}`), nil
+				case "5117548213586022444-00":
+					return maiqyHTTPResp(`{"code":200,"msg":"ok","data":[{"ordersn":"SN0","external_orderno":"5117548213586022444-00","status":3,"total_price":"15.00","has_back_money":"0.00"}]}`), nil
+				case "5117548213586022444-01":
+					return maiqyHTTPResp(`{"code":200,"msg":"ok","data":[{"ordersn":"SN1","external_orderno":"5117548213586022444-01","status":5,"total_price":"15.00","has_back_money":"15.00"}]}`), nil
+				default:
+					return maiqyHTTPResp(`{"code":200,"msg":"ok","data":[]}`), nil
+				}
+			case "/api/v1/order/close":
+				if rejectClose {
+					return maiqyHTTPResp(`{"code":400,"msg":"买家已点餐出餐，不支持撤单"}`), nil
+				}
+				sn, _ := req["ordersn"].(string)
+				closed = append(closed, sn)
+				return maiqyHTTPResp(`{"code":200,"msg":"撤单成功"}`), nil
+			}
+			return maiqyHTTPResp(`{"code":500,"msg":"unexpected"}`), nil
+		}),
+	}
+
+	// SN0 成功 + SN1 已取消 -> 聚合为部分退款
+	o, err := m.Query(context.Background(), "5117548213586022444")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.State != StatePartial || o.UpstreamID != "SN0,SN1" {
+		t.Fatalf("unexpected order: %+v", o)
+	}
+
+	// 发起撤单时只对未取消的 SN0 调用 /close
+	res, err := m.Cancel(context.Background(), "5117548213586022444")
+	if err != nil || !res.Accepted {
+		t.Fatalf("want Accepted, got res=%+v err=%v", res, err)
+	}
+	if len(closed) != 1 || closed[0] != "SN0" {
+		t.Fatalf("want only SN0 closed, got %v", closed)
+	}
+
+	// 上游业务拒绝（code=400）应返回 Rejected=true 而不是 error
+	rejectClose = true
+	res, err = m.Cancel(context.Background(), "5117548213586022444")
+	if err != nil || !res.Rejected {
+		t.Fatalf("want Rejected=true without err, got res=%+v err=%v", res, err)
 	}
 }

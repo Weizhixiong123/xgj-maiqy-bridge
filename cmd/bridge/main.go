@@ -5,17 +5,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"xgj-maiqy-bridge/internal/config"
 	"xgj-maiqy-bridge/internal/notify"
@@ -26,7 +30,17 @@ import (
 )
 
 func main() {
+	hc := flag.Bool("healthcheck", false, "执行本地健康检查后退出（供 Docker HEALTHCHECK 使用）")
+	flag.Parse()
+
 	cfg := config.Load()
+	if *hc {
+		if err := runHealthcheck(cfg.ListenAddr); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	st, err := store.Open(cfg.DataFile)
 	if err != nil {
@@ -34,6 +48,7 @@ func main() {
 	}
 
 	client := xgj.NewClient(cfg.XgjBaseURL, cfg.XgjAppKey, cfg.XgjAppSecret, cfg.XgjSellerID)
+	warnConfig(cfg, client)
 
 	var up upstream.Adapter
 	var maiqy *upstream.Maiqy
@@ -46,31 +61,36 @@ func main() {
 	}
 
 	svc := &service.RefundService{
-		Xgj:           client,
-		Upstream:      up,
-		Store:         st,
-		Notifier:      notify.New(cfg.NotifyWebhook, cfg.NotifyKind),
-		AutoRefund:    cfg.AutoRefundEnabled,
-		RetryMax:      cfg.RetryMax,
-		RetryInterval: cfg.RetryInterval,
+		Xgj:                    client,
+		Upstream:               up,
+		Store:                  st,
+		Notifier:               notify.New(cfg.NotifyWebhook, cfg.NotifyKind),
+		AutoRefund:             cfg.AutoRefundEnabled,
+		TryCancelAfterShip:     cfg.TryCancelAfterShip,
+		AutoRefuseOnCancelFail: cfg.AutoRefuseOnCancelFail,
+		RefuseReason:           cfg.XgjRefuseReason,
+		RefuseExplain:          cfg.XgjRefuseExplain,
+		RetryMax:               cfg.RetryMax,
+		RetryInterval:          cfg.RetryInterval,
 	}
 	svc.ResumePending(context.Background())
+
+	var bgWG sync.WaitGroup
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Write([]byte("ok"))
 	})
-	mux.HandleFunc("POST /webhook/xgj/order", xgjPushHandler(cfg, svc))
+	mux.HandleFunc("POST /webhook/xgj/order", xgjPushHandler(cfg, svc, &bgWG))
 	if maiqy != nil {
-		// 订单异步回调 与 撤单回调 处理方式相同：验签后触发重新判断
-		mux.HandleFunc("POST /webhook/maiqy/order", maiqyCallbackHandler(maiqy, svc))
-		mux.HandleFunc("POST /webhook/maiqy/close", maiqyCallbackHandler(maiqy, svc))
+		mux.HandleFunc("POST /webhook/maiqy/order", maiqyCallbackHandler(maiqy, svc, false, &bgWG))
+		mux.HandleFunc("POST /webhook/maiqy/close", maiqyCallbackHandler(maiqy, svc, true, &bgWG))
 	}
 
 	srv := &http.Server{Addr: cfg.ListenAddr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
-		log.Printf("listening on %s (upstream=%s, auto_refund=%v, verify_push=%v)",
-			cfg.ListenAddr, up.Name(), cfg.AutoRefundEnabled, cfg.XgjVerifyPush)
+		log.Printf("listening on %s (upstream=%s, auto_refund=%v, try_cancel_after_ship=%v, auto_refuse=%v, verify_push=%v)",
+			cfg.ListenAddr, up.Name(), cfg.AutoRefundEnabled, cfg.TryCancelAfterShip, cfg.AutoRefuseOnCancelFail, cfg.XgjVerifyPush)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatal(err)
 		}
@@ -79,9 +99,61 @@ func main() {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	<-sig
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	log.Println("shutting down...")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	srv.Shutdown(ctx)
+	if err := srv.Shutdown(ctx); err != nil {
+		log.Printf("http shutdown: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		bgWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		log.Println("shutdown timeout waiting background tasks")
+	}
+}
+
+func warnConfig(cfg *config.Config, client *xgj.Client) {
+	if cfg.Upstream == "maiqy" && (cfg.MaiqyBaseURL == "" || cfg.MaiqyAppID == "" || cfg.MaiqyAPIKey == "") {
+		log.Println("[warn] UPSTREAM=maiqy 但 MAIQY_BASE_URL / MAIQY_APPID / MAIQY_APIKEY 未配置完整")
+	}
+	if cfg.AutoRefundEnabled && !client.HasCredentials() {
+		log.Println("[warn] AUTO_REFUND_ENABLED=true 但未配置闲管家 XGJ_APP_KEY / XGJ_APP_SECRET")
+	}
+}
+
+func healthcheckURL(listenAddr string) string {
+	host, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return "http://127.0.0.1:8080/healthz"
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	if port == "" {
+		port = "8080"
+	}
+	return "http://" + net.JoinHostPort(host, port) + "/healthz"
+}
+
+func runHealthcheck(listenAddr string) error {
+	c := &http.Client{Timeout: 3 * time.Second}
+	resp, err := c.Get(healthcheckURL(listenAddr))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 128))
+	if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(body)) != "ok" {
+		return fmt.Errorf("unexpected healthcheck response: http=%d body=%q", resp.StatusCode, body)
+	}
+	return nil
 }
 
 func writeXgjResp(w http.ResponseWriter, status int, result, msg string) {
@@ -91,7 +163,7 @@ func writeXgjResp(w http.ResponseWriter, status int, result, msg string) {
 }
 
 // xgjPushHandler 接收闲管家订单推送：验签 → 解析 → 立即应答 → 后台处理。
-func xgjPushHandler(cfg *config.Config, svc *service.RefundService) http.HandlerFunc {
+func xgjPushHandler(cfg *config.Config, svc *service.RefundService, bgWG *sync.WaitGroup) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 		if err != nil {
@@ -128,14 +200,18 @@ func xgjPushHandler(cfg *config.Config, svc *service.RefundService) http.Handler
 		}
 		p.Raw = body
 
-		go svc.HandlePush(context.Background(), p)
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			svc.HandlePush(context.Background(), p)
+		}()
 
 		writeXgjResp(w, http.StatusOK, "success", "接收成功")
 	}
 }
 
-// maiqyCallbackHandler 接收卡速售回调：验签 → 返回 "ok" → 重新判断该订单。
-func maiqyCallbackHandler(m *upstream.Maiqy, svc *service.RefundService) http.HandlerFunc {
+// maiqyCallbackHandler 接收卡速售订单/撤单回调：验签 → 返回 "ok" → 重新判断或立即处理撤单失败。
+func maiqyCallbackHandler(m *upstream.Maiqy, svc *service.RefundService, isClose bool, bgWG *sync.WaitGroup) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		params, err := parseCallbackParams(r)
 		if err != nil {
@@ -154,7 +230,15 @@ func maiqyCallbackHandler(m *upstream.Maiqy, svc *service.RefundService) http.Ha
 			params["has_back_money"], params["recharge_hints"])
 
 		if orderNo != "" && orderNo != "<nil>" {
-			go svc.Recheck(context.Background(), orderNo)
+			bgWG.Add(1)
+			go func() {
+				defer bgWG.Done()
+				if isClose {
+					svc.HandleCloseCallback(context.Background(), orderNo, fmt.Sprint(params["close_status"]), fmt.Sprint(params["recharge_hints"]))
+				} else {
+					svc.Recheck(context.Background(), upstream.BaseOrderNo(orderNo))
+				}
+			}()
 		}
 		w.Write([]byte("ok"))
 	}

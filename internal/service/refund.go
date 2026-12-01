@@ -21,14 +21,20 @@ type XgjAPI interface {
 	HasCredentials() bool
 	RefundDetail(ctx context.Context, orderNo string) (*xgj.RefundDetail, error)
 	AgreeRefund(ctx context.Context, req xgj.AgreeRefundReq) error
+	RefuseReasons(ctx context.Context, orderNo string) ([]string, error)
+	RefuseRefund(ctx context.Context, req xgj.RefuseRefundReq) error
 }
 
 type RefundService struct {
-	Xgj        XgjAPI
-	Upstream   upstream.Adapter
-	Store      *store.Store
-	Notifier   *notify.Notifier
-	AutoRefund bool // false = 只判断 + 通知（dry-run）
+	Xgj                    XgjAPI
+	Upstream               upstream.Adapter
+	Store                  *store.Store
+	Notifier               *notify.Notifier
+	AutoRefund             bool // false = 只判断 + 通知（dry-run）
+	TryCancelAfterShip     bool // true = 已发货申请仅退款也向卡速售发起撤单
+	AutoRefuseOnCancelFail bool // true = 上游撤单失败自动调闲管家拒绝退款
+	RefuseReason           string
+	RefuseExplain          string
 
 	RetryMax      int
 	RetryInterval time.Duration
@@ -90,12 +96,47 @@ func applyRefundDetail(ev *store.Event, rd *xgj.RefundDetail) {
 	ev.RefundReason = rd.RefundReason
 }
 
-// Recheck 上游状态有变化（如撤单回调）时，立即重新处理该订单的待重试事件。
+// Recheck 上游状态有变化时，立即重新处理该订单的待重试事件。
 func (s *RefundService) Recheck(ctx context.Context, orderNo string) {
+	orderNo = upstream.BaseOrderNo(orderNo)
 	for _, e := range s.Store.Pending(orderNo) {
 		if ev, ok := s.Store.Claim(e.Key, e); ok {
 			s.process(ctx, ev)
 		}
+	}
+}
+
+// HandleCloseCallback 处理卡速售撤单回调。
+// 当 close_status == "3"（明确撤单失败）时先查上游确认聚合状态，确认非已撤单后立即触发拒退或人工通知。
+func (s *RefundService) HandleCloseCallback(ctx context.Context, orderNo, closeStatus, hints string) {
+	orderNo = upstream.BaseOrderNo(orderNo)
+	if closeStatus != "3" {
+		s.Recheck(ctx, orderNo)
+		return
+	}
+
+	upOrder, err := s.Upstream.Query(ctx, orderNo)
+	if err == nil && upOrder != nil && upOrder.State == upstream.StateCancelled {
+		s.Recheck(ctx, orderNo)
+		return
+	}
+
+	for _, e := range s.Store.Pending(orderNo) {
+		ev, ok := s.Store.Claim(e.Key, e)
+		if !ok {
+			continue
+		}
+		if err == nil && upOrder != nil && upOrder.State == upstream.StatePartial {
+			ev.Reason = "上游部分退款（多子单仅部分撤单成功）"
+			s.finish(ev, "manual")
+			s.Notifier.Sendf(ctx, "【需人工审核】%s\n原因：%s", orderSummary(ev), ev.Reason)
+			continue
+		}
+		msg := "上游撤单失败"
+		if hints != "" && hints != "<nil>" {
+			msg = "上游撤单失败: " + hints
+		}
+		s.onCancelRejected(ctx, ev, msg)
 	}
 }
 
@@ -144,10 +185,11 @@ func (s *RefundService) process(ctx context.Context, ev *store.Event) {
 	}
 
 	d := rules.Decide(rules.Facts{
-		OrderStatus:  xgj.OrderStatus(ev.OrderStatus),
-		RefundStatus: xgj.RefundStatus(ev.RefundStatus),
-		RefundType:   xgj.RefundType(ev.RefundType),
-		Upstream:     upOrder,
+		OrderStatus:        xgj.OrderStatus(ev.OrderStatus),
+		RefundStatus:       xgj.RefundStatus(ev.RefundStatus),
+		RefundType:         xgj.RefundType(ev.RefundType),
+		TryCancelAfterShip: s.TryCancelAfterShip,
+		Upstream:           upOrder,
 	})
 	ev.Action, ev.Reason = d.Action.String(), d.Reason
 	log.Printf("[refund] %s attempt=%d -> %s: %s", orderNo, ev.Attempts, d.Action, d.Reason)
@@ -178,7 +220,7 @@ func (s *RefundService) process(ctx context.Context, ev *store.Event) {
 }
 
 // cancelUpstream 发起上游撤单。撤单是异步的：受理后进入重试，
-// 等上游状态变成“已撤单”时，规则会给出“同意退款”，再执行退款。
+// 等上游状态变成“已撤单”时，规则会给出“同意退款”，再执行退款；明确拒撤则触发拒退或人工通知。
 func (s *RefundService) cancelUpstream(ctx context.Context, ev *store.Event) {
 	if ev.CancelSent {
 		s.retry(ctx, ev)
@@ -187,9 +229,12 @@ func (s *RefundService) cancelUpstream(ctx context.Context, ev *store.Event) {
 	res, err := s.Upstream.Cancel(ctx, ev.OrderNo)
 	switch {
 	case err != nil:
-		// 上游拒绝撤单（不支持撤单 / 已发货等），绝不退款
-		s.finish(ev, "manual")
-		s.Notifier.Sendf(ctx, "【撤单失败·未退款】%s\n%v", orderSummary(ev), err)
+		// 网络/500 临时错误，走重试而非误判已点餐
+		log.Printf("[refund] cancel upstream error %s: %v", ev.OrderNo, err)
+		ev.Reason = "上游撤单请求异常: " + err.Error()
+		s.retry(ctx, ev)
+	case res.Rejected:
+		s.onCancelRejected(ctx, ev, res.Message)
 	case res.Confirmed:
 		s.refund(ctx, ev, rules.Decision{Action: rules.ActionAgreeRefund, Reason: "上游已确认撤单"})
 	case res.Accepted:
@@ -200,6 +245,48 @@ func (s *RefundService) cancelUpstream(ctx context.Context, ev *store.Event) {
 		s.finish(ev, "manual")
 		s.Notifier.Sendf(ctx, "【撤单未受理·未退款】%s\n%s", orderSummary(ev), res.Message)
 	}
+}
+
+func (s *RefundService) onCancelRejected(ctx context.Context, ev *store.Event, msg string) {
+	if !s.AutoRefund || !s.AutoRefuseOnCancelFail {
+		s.finish(ev, "manual")
+		s.Notifier.Sendf(ctx, "【撤单失败·未退款】%s\n上游返回：%s\n请前往闲鱼核实并拒绝退款", orderSummary(ev), msg)
+		return
+	}
+
+	reason := s.pickRefuseReason(ctx, ev.OrderNo)
+	explain := s.RefuseExplain
+	if explain == "" {
+		explain = msg
+	}
+	err := s.Xgj.RefuseRefund(ctx, xgj.RefuseRefundReq{
+		OrderNo:       ev.OrderNo,
+		RefuseReason:  reason,
+		RefuseExplain: explain,
+	})
+	if err == nil {
+		s.finish(ev, "done")
+		s.Notifier.Sendf(ctx, "【已自动拒绝退款】%s\n上游撤单失败（%s），已在闲管家自动拒绝退款（原因：%s）", orderSummary(ev), msg, reason)
+		return
+	}
+	s.finish(ev, "manual")
+	s.Notifier.Sendf(ctx, "【自动拒绝失败·请手动拒绝】%s\n上游撤单失败（%s），调用闲管家拒绝接口报错：%v", orderSummary(ev), msg, err)
+}
+
+func (s *RefundService) pickRefuseReason(ctx context.Context, orderNo string) string {
+	if s.RefuseReason != "" {
+		return s.RefuseReason
+	}
+	reasons, err := s.Xgj.RefuseReasons(ctx, orderNo)
+	if err != nil || len(reasons) == 0 {
+		return "未沟通协商一致"
+	}
+	for _, r := range reasons {
+		if r == "未沟通协商一致" {
+			return r
+		}
+	}
+	return reasons[0]
 }
 
 func (s *RefundService) refund(ctx context.Context, ev *store.Event, d rules.Decision) {

@@ -21,10 +21,11 @@ func (a Action) String() string {
 }
 
 type Facts struct {
-	OrderStatus  xgj.OrderStatus
-	RefundStatus xgj.RefundStatus
-	RefundType   xgj.RefundType
-	Upstream     *upstream.Order // nil 表示上游查询失败
+	OrderStatus        xgj.OrderStatus
+	RefundStatus       xgj.RefundStatus
+	RefundType         xgj.RefundType
+	TryCancelAfterShip bool
+	Upstream           *upstream.Order // nil 表示上游查询失败
 }
 
 type Decision struct {
@@ -83,6 +84,8 @@ func Decide(f Facts) Decision {
 			return Decision{ActionRetryLater, "已发货且上游状态不明，暂不退款"}
 		case up == upstream.StateCancelled:
 			return Decision{ActionAgreeRefund, "已发货但上游已撤单/已退款"}
+		case f.TryCancelAfterShip && (up == upstream.StateProcessing || up == upstream.StateSuccess):
+			return Decision{ActionCancelUpstreamThenRefund, "已发货申请仅退款，尝试向上游撤单（未点餐则退，已点餐则拒）"}
 		case up == upstream.StateSuccess && redeemed != nil && !*redeemed:
 			return Decision{ActionCancelUpstreamThenRefund, "已发货但卡密未核销，尝试作废后退款"}
 		default:

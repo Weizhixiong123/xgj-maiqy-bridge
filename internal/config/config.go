@@ -26,8 +26,12 @@ type Config struct {
 	MaiqyAPIKey           string // 签名 apikey
 	MaiqyCloseCallbackURL string // 撤单回调公网地址，如 https://你的域名/webhook/maiqy/close
 
-	// 安全开关：false 时只做判断 + 通知，不真正调用退款 / 撤单接口
-	AutoRefundEnabled bool
+	// 安全开关与售后策略
+	AutoRefundEnabled      bool   // false 时只判断 + 通知，不真正撤单 / 退款 / 拒绝
+	TryCancelAfterShip     bool   // true 时已发货收到仅退款也向卡速售发起撤单（麦当劳代下等点餐链接适用）
+	AutoRefuseOnCancelFail bool   // true 时上游明确撤单失败（已点餐出餐）自动在闲管家拒绝退款；false 仅通知人工
+	XgjRefuseReason        string // 自动拒绝原因（留空则自动查询闲管家可用原因列表并优先选“未沟通协商一致”）
+	XgjRefuseExplain       string // 自动拒绝说明
 
 	// 重试
 	RetryMax      int
@@ -47,23 +51,27 @@ func Load() *Config {
 	verifyPush := getBool("XGJ_VERIFY_PUSH", appSecret != "")
 
 	return &Config{
-		ListenAddr:            get("LISTEN_ADDR", ":8080"),
-		XgjBaseURL:            get("XGJ_BASE_URL", "https://open.goofish.pro"),
-		XgjAppKey:             get("XGJ_APP_KEY", ""),
-		XgjAppSecret:          appSecret,
-		XgjSellerID:           get("XGJ_SELLER_ID", ""),
-		XgjVerifyPush:         verifyPush,
-		Upstream:              get("UPSTREAM", "mock"),
-		MaiqyBaseURL:          get("MAIQY_BASE_URL", ""),
-		MaiqyAppID:            get("MAIQY_APPID", ""),
-		MaiqyAPIKey:           get("MAIQY_APIKEY", ""),
-		MaiqyCloseCallbackURL: get("MAIQY_CLOSE_CALLBACK_URL", ""),
-		AutoRefundEnabled:     getBool("AUTO_REFUND_ENABLED", false),
-		RetryMax:              getInt("RETRY_MAX", 5),
-		RetryInterval:         time.Duration(getInt("RETRY_INTERVAL_SECONDS", 60)) * time.Second,
-		NotifyWebhook:         get("NOTIFY_WEBHOOK", ""),
-		NotifyKind:            get("NOTIFY_KIND", "wecom"),
-		DataFile:              get("DATA_FILE", "data/store.json"),
+		ListenAddr:             get("LISTEN_ADDR", ":8080"),
+		XgjBaseURL:             get("XGJ_BASE_URL", "https://open.goofish.pro"),
+		XgjAppKey:              get("XGJ_APP_KEY", ""),
+		XgjAppSecret:           appSecret,
+		XgjSellerID:            get("XGJ_SELLER_ID", ""),
+		XgjVerifyPush:          verifyPush,
+		Upstream:               get("UPSTREAM", "mock"),
+		MaiqyBaseURL:           get("MAIQY_BASE_URL", ""),
+		MaiqyAppID:             get("MAIQY_APPID", ""),
+		MaiqyAPIKey:            get("MAIQY_APIKEY", ""),
+		MaiqyCloseCallbackURL:  get("MAIQY_CLOSE_CALLBACK_URL", ""),
+		AutoRefundEnabled:      getBool("AUTO_REFUND_ENABLED", false),
+		TryCancelAfterShip:     getBool("TRY_CANCEL_AFTER_SHIP", true),
+		AutoRefuseOnCancelFail: getBool("AUTO_REFUSE_ON_CANCEL_FAIL", false),
+		XgjRefuseReason:        get("XGJ_REFUSE_REASON", ""),
+		XgjRefuseExplain:       get("XGJ_REFUSE_EXPLAIN", "订单已下单出餐/使用，不支持取消退款"),
+		RetryMax:               getInt("RETRY_MAX", 5),
+		RetryInterval:          time.Duration(getInt("RETRY_INTERVAL_SECONDS", 60)) * time.Second,
+		NotifyWebhook:          get("NOTIFY_WEBHOOK", ""),
+		NotifyKind:             get("NOTIFY_KIND", "wecom"),
+		DataFile:               get("DATA_FILE", "data/store.json"),
 	}
 }
 

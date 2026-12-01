@@ -21,7 +21,7 @@ func (s State) String() string {
 
 type Order struct {
 	OrderNo    string // 闲鱼订单号（作为上游外部单号 external_orderno）
-	UpstreamID string // 上游订单号（ordersn）
+	UpstreamID string // 上游订单号（ordersn，多子单逗号分隔）
 	State      State
 	// CardRedeemed 卡密是否已被核销；nil 表示上游无法判断
 	CardRedeemed *bool
@@ -32,6 +32,8 @@ type CancelResult struct {
 	Confirmed bool
 	// Accepted 撤单请求已受理，结果需等待回调或再次查询
 	Accepted bool
+	// Rejected 上游明确业务拒绝撤单（如已点餐出餐、商品不支持撤单，区别于网络超时等临时错误）
+	Rejected bool
 	Message  string
 }
 

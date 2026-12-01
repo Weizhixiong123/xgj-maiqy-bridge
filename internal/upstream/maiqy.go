@@ -173,6 +173,21 @@ type maiqyOrder struct {
 	RechargeHints   string  `json:"recharge_hints"`
 }
 
+// BaseOrderNo 去掉闲管家虚拟货源子单后缀（例如 "5117548213586022444-00" -> "5117548213586022444"）。
+func BaseOrderNo(extNo string) string {
+	idx := strings.LastIndexByte(extNo, '-')
+	if idx <= 0 || idx == len(extNo)-1 {
+		return extNo
+	}
+	suffix := extNo[idx+1:]
+	for i := 0; i < len(suffix); i++ {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return extNo
+		}
+	}
+	return extNo[:idx]
+}
+
 // MapState 卡速售订单状态 → 桥接状态。
 //
 //	-1 未支付 / 1 等待处理 / 2 正在处理 → 处理中（保守：需撤单）
@@ -200,62 +215,176 @@ func MapState(status int, total, back float64) State {
 	}
 }
 
-// Query 用闲鱼订单号（external_orderno）查询上游订单。
-// 要求：所有上游订单都由桥接下单，且 external_orderno = 闲鱼订单号。
-func (m *Maiqy) Query(ctx context.Context, orderNo string) (*Order, error) {
+func (m *Maiqy) querySubOrders(ctx context.Context, orderNo string) ([]maiqyOrder, error) {
 	if orderNo == "" || strings.Contains(orderNo, ",") {
 		return nil, errors.New("maiqy: 非法订单号")
 	}
+
+	var matched []maiqyOrder
+	seen := map[string]bool{}
+	add := func(o maiqyOrder) {
+		if o.OrderSN != "" && seen[o.OrderSN] {
+			return
+		}
+		if o.OrderSN != "" {
+			seen[o.OrderSN] = true
+		}
+		matched = append(matched, o)
+	}
+
+	// 1. 先按主订单号查询（兼容直接传闲鱼单号，以及接口前缀/模糊匹配返回子单）
 	var list []maiqyOrder
 	if err := m.do(ctx, "/api/v1/order/info", map[string]any{"external_orderno": orderNo, "day": "0"}, &list); err != nil {
 		return nil, err
 	}
-	var matched []maiqyOrder
 	for _, o := range list {
-		if o.ExternalOrderNo == orderNo {
-			matched = append(matched, o)
+		if o.ExternalOrderNo == orderNo || BaseOrderNo(o.ExternalOrderNo) == orderNo {
+			add(o)
 		}
 	}
-	switch len(matched) {
-	case 0:
+	if len(matched) > 0 {
+		return matched, nil
+	}
+
+	// 2. 若精确查无结果，尝试闲管家虚拟货源子单格式（-00, -01, ...）
+	for i := 0; i < 20; i++ {
+		subNo := fmt.Sprintf("%s-%02d", orderNo, i)
+		var subList []maiqyOrder
+		if err := m.do(ctx, "/api/v1/order/info", map[string]any{"external_orderno": subNo, "day": "0"}, &subList); err != nil {
+			return nil, err
+		}
+		found := false
+		for _, o := range subList {
+			if o.ExternalOrderNo == subNo {
+				add(o)
+				found = true
+			}
+		}
+		if !found {
+			break
+		}
+	}
+	return matched, nil
+}
+
+// AggregateOrders 聚合同一闲鱼订单关联的一笔或多笔上游子单状态。
+func AggregateOrders(orderNo string, matched []maiqyOrder) (*Order, error) {
+	if len(matched) == 0 {
 		return &Order{OrderNo: orderNo, State: StateNotSubmitted}, nil
-	case 1:
+	}
+
+	var ids []string
+	allCancelled := true
+	allSuccess := true
+	hasProcessing := false
+	hasPartial := false
+	hasCancelled := false
+	hasUnknown := false
+
+	for _, o := range matched {
+		st, err := o.Status.int()
+		if err != nil {
+			return nil, fmt.Errorf("maiqy: 无法解析状态 %q", o.Status)
+		}
+		s := MapState(st, o.TotalPrice.float(), o.HasBackMoney.float())
+		if o.OrderSN != "" {
+			ids = append(ids, o.OrderSN)
+		}
+		if s != StateCancelled {
+			allCancelled = false
+		}
+		if s != StateSuccess {
+			allSuccess = false
+		}
+		switch s {
+		case StateProcessing:
+			hasProcessing = true
+		case StatePartial:
+			hasPartial = true
+		case StateCancelled:
+			hasCancelled = true
+		case StateUnknown:
+			hasUnknown = true
+		}
+	}
+
+	var agg State
+	switch {
+	case hasUnknown:
+		agg = StateUnknown
+	case allCancelled:
+		agg = StateCancelled
+	case hasProcessing:
+		agg = StateProcessing
+	case hasPartial || (hasCancelled && !allCancelled):
+		agg = StatePartial
+	case allSuccess:
+		agg = StateSuccess
 	default:
-		// 一个闲鱼订单对应多笔上游订单，无法自动判断
-		return nil, fmt.Errorf("maiqy: 订单 %s 匹配到 %d 笔上游订单", orderNo, len(matched))
+		agg = StateUnknown
 	}
-	o := matched[0]
-	st, err := o.Status.int()
-	if err != nil {
-		return nil, fmt.Errorf("maiqy: 无法解析状态 %q", o.Status)
-	}
+
 	return &Order{
-		OrderNo:    orderNo,
-		UpstreamID: o.OrderSN,
-		State:      MapState(st, o.TotalPrice.float(), o.HasBackMoney.float()),
-		// 卡速售没有任何接口能查询卡密是否已使用
-		CardRedeemed: nil,
+		OrderNo:      orderNo,
+		UpstreamID:   strings.Join(ids, ","),
+		State:        agg,
+		CardRedeemed: nil, // 卡速售没有任何接口能查询卡密是否已使用
 	}, nil
 }
 
-// Cancel 发起撤单。返回 Accepted 仅代表受理，最终结果需等撤单回调或再次 Query。
-func (m *Maiqy) Cancel(ctx context.Context, orderNo string) (*CancelResult, error) {
-	o, err := m.Query(ctx, orderNo)
+// Query 用闲鱼订单号（external_orderno）查询上游订单，自动兼容 -00 子单格式。
+func (m *Maiqy) Query(ctx context.Context, orderNo string) (*Order, error) {
+	matched, err := m.querySubOrders(ctx, orderNo)
 	if err != nil {
 		return nil, err
 	}
-	switch o.State {
-	case StateNotSubmitted:
-		return nil, errors.New("maiqy: 上游无此订单，无需撤单")
-	case StateCancelled:
+	return AggregateOrders(orderNo, matched)
+}
+
+// Cancel 发起撤单。
+// 遇到业务拒绝（code=400）返回 Rejected=true，网络/500 返回 error；Accepted 需等待回调或轮询。
+func (m *Maiqy) Cancel(ctx context.Context, orderNo string) (*CancelResult, error) {
+	matched, err := m.querySubOrders(ctx, orderNo)
+	if err != nil {
+		return nil, err
+	}
+	if len(matched) == 0 {
+		return &CancelResult{Rejected: true, Message: "上游无此订单"}, nil
+	}
+
+	var toClose []maiqyOrder
+	for _, o := range matched {
+		st, err := o.Status.int()
+		if err != nil {
+			return nil, fmt.Errorf("maiqy: 无法解析状态 %q", o.Status)
+		}
+		s := MapState(st, o.TotalPrice.float(), o.HasBackMoney.float())
+		switch s {
+		case StateCancelled:
+			// 已取消/全额退款，无需再撤
+		case StatePartial:
+			return &CancelResult{Rejected: true, Message: "上游订单已部分退款，需人工核实"}, nil
+		default:
+			toClose = append(toClose, o)
+		}
+	}
+
+	if len(toClose) == 0 {
 		return &CancelResult{Confirmed: true, Message: "上游已取消/已退款"}, nil
 	}
-	params := map[string]any{"ordersn": o.UpstreamID}
-	if m.CallbackURL != "" {
-		params["callbackUrl"] = m.CallbackURL
-	}
-	if err := m.do(ctx, "/api/v1/order/close", params, nil); err != nil {
-		return nil, err
+
+	for _, o := range toClose {
+		params := map[string]any{"ordersn": o.OrderSN}
+		if m.CallbackURL != "" {
+			params["callbackUrl"] = m.CallbackURL
+		}
+		if err := m.do(ctx, "/api/v1/order/close", params, nil); err != nil {
+			var apiErr *APIError
+			if errors.As(err, &apiErr) && apiErr.Code == 400 {
+				return &CancelResult{Rejected: true, Message: apiErr.Msg}, nil
+			}
+			return nil, err
+		}
 	}
 	return &CancelResult{Accepted: true, Message: "撤单已受理，等待结果"}, nil
 }
